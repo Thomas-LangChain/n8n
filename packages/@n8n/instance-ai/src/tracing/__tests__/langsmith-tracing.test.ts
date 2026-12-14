@@ -1836,6 +1836,80 @@ describe('createInstanceAiTraceContext', () => {
 		);
 	});
 
+	describe('deployment metadata', () => {
+		const options = {
+			threadId: 'thread-1',
+			messageId: 'message-1',
+			runId: 'run-1',
+			userId: 'user-1',
+			input: { message: 'hello' },
+		};
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		it.each([
+			['turn', async () => await createInstanceAiTraceContext(options)],
+			['resume', async () => await continueInstanceAiTraceContext(undefined, options)],
+			[
+				'internal operation',
+				async () =>
+					await createInternalOperationTraceContext({ ...options, operationName: 'thread_title' }),
+			],
+		])('exports deployment metadata on the %s root', async (_kind, createTrace) => {
+			vi.stubEnv('LANGSMITH_ENVIRONMENT', 'staging');
+			vi.stubEnv('LANGSMITH_REVISION_ID', '357e949547671e2cd1c017eb4e7c809cd55bd121');
+			vi.stubEnv('N8N_INSTANCE_AI_TRACE_INTERNAL', 'true');
+
+			const tracing = await createTrace();
+			expect(tracing?.rootRun.metadata).toMatchObject({
+				environment: 'staging',
+				revision_id: '357e949547671e2cd1c017eb4e7c809cd55bd121',
+			});
+
+			await tracing!.finishRun(tracing!.rootRun, {});
+			const span = agentsMock.getSpans().find((entry) => entry.id === tracing?.rootRun.otelSpanId);
+			expect(span?.ended).toBe(true);
+			expect(agentsMock.getLastTransformExportedSpan()?.(span)).toMatchObject({
+				attributes: {
+					'langsmith.metadata.environment': 'staging',
+					'langsmith.metadata.revision_id': '357e949547671e2cd1c017eb4e7c809cd55bd121',
+				},
+			});
+		});
+
+		it('omits deployment metadata when configuration is absent', async () => {
+			vi.stubEnv('LANGSMITH_ENVIRONMENT', undefined);
+			vi.stubEnv('LANGSMITH_REVISION_ID', undefined);
+
+			const tracing = await createInstanceAiTraceContext(options);
+			expect(tracing?.rootRun.metadata).toMatchObject({ thread_id: 'thread-1' });
+			expect(tracing?.rootRun.metadata).not.toHaveProperty('environment');
+			expect(tracing?.rootRun.metadata).not.toHaveProperty('revision_id');
+
+			const span = agentsMock.getSpans().find((entry) => entry.id === tracing?.rootRun.otelSpanId);
+			expect(span?.attributes).not.toHaveProperty(['langsmith.metadata.environment']);
+			expect(span?.attributes).not.toHaveProperty(['langsmith.metadata.revision_id']);
+		});
+
+		it('preserves caller metadata precedence', async () => {
+			vi.stubEnv('LANGSMITH_ENVIRONMENT', 'staging');
+			vi.stubEnv('LANGSMITH_REVISION_ID', '357e949547671e2cd1c017eb4e7c809cd55bd121');
+
+			const tracing = await createInstanceAiTraceContext({
+				...options,
+				metadata: { environment: 'canary' },
+			});
+
+			expect(tracing?.rootRun.metadata).toMatchObject({
+				environment: 'canary',
+				revision_id: '357e949547671e2cd1c017eb4e7c809cd55bd121',
+				thread_id: 'thread-1',
+			});
+		});
+	});
+
 	it('creates an orchestrator resume root without a previous trace when tracing is enabled', async () => {
 		const tracing = await continueInstanceAiTraceContext(undefined, {
 			threadId: 'thread-1',
