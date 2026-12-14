@@ -246,6 +246,7 @@ export {
 	createRuntimeSkillSource,
 	createRuntimeSkillTools,
 	createSkillLoadTool,
+	loadRuntimeSkillInstructions,
 	findRuntimeSkillEntry,
 	isMainSkillFilePath,
 	extendRuntimeSkillSource,

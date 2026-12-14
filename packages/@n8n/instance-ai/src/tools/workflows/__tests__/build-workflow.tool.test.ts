@@ -1,4 +1,4 @@
-import { isZodSchema } from '@n8n/agents';
+import { createRuntimeSkillSource, isZodSchema } from '@n8n/agents';
 import {
 	instanceAiSetupCredentialAppliedKey,
 	instanceAiSetupCredentialSelectionKey,
@@ -1012,21 +1012,73 @@ describe('createBuildWorkflowTool', () => {
 		['reusable', 'post-build-flow'],
 		['one-off', 'one-off-operations'],
 	] as const)(
-		'tells the agent to load the %s follow-up skill',
+		'includes the skill instructions for a successful %s build',
 		async (executionIntent, skillId) => {
-			const { context, filePath } = makeContext({ source: 'workflow source' });
-			const result = await executeTool<BuildToolOutput>(createBuildWorkflowTool(context), {
-				filePath,
-				name: 'Request tracker',
-				executionIntent,
-			});
-			expect(result.success).toBe(true);
-			expect(result.postBuildFlow?.instructions).toBe(`Load the ${skillId} skill with load_skill.`);
-			expect(result.postBuildFlow?.guidance).toContain(
-				`Load the ${skillId} skill with load_skill now and follow it`,
+			const { context, filePath } = makeContext({});
+			const skills = createRuntimeSkillSource([
+				{
+					id: 'post-build-flow',
+					name: 'post-build-flow',
+					description: 'Reusable build',
+					instructions: 'Verify the workflow.',
+				},
+				{
+					id: 'one-off-operations',
+					name: 'one-off-operations',
+					description: 'One-off build',
+					instructions: 'Run the workflow live.',
+				},
+			]);
+			const result = await executeTool<BuildToolOutput>(
+				createBuildWorkflowTool({ ...context, runtimeSkills: skills }),
+				{ filePath, name: 'Request tracker', executionIntent },
 			);
+
+			expect(result).toMatchObject({ success: true, postBuildFlow: { skillId } });
+			expect(result.postBuildFlow?.instructions).toContain(
+				executionIntent === 'one-off' ? 'Run the workflow live.' : 'Verify the workflow.',
+			);
+			expect(result.postBuildFlow?.guidance).not.toContain('load_skill');
 		},
 	);
+
+	it('skips skill loading for a successful supporting build', async () => {
+		const prepare = vi.fn(async () => await Promise.resolve());
+		const { context, filePath } = makeContext({
+			overrides: { runtimeSkills: { ...createRuntimeSkillSource([]), prepare } },
+		});
+		const result = await executeTool<BuildToolOutput>(createBuildWorkflowTool(context), {
+			filePath,
+			isSupportingWorkflow: true,
+		});
+
+		expect(result).toMatchObject({ success: true, workflowId: 'wf-1' });
+		expect(result.postBuildFlow).toBeUndefined();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it('keeps manual skill loading available when the runtime loader throws', async () => {
+		const { context, filePath } = makeContext({});
+		const skills = {
+			...createRuntimeSkillSource([]),
+			prepare: async () => {
+				throw new Error('Skill source unavailable');
+			},
+		};
+		const result = await executeTool<BuildToolOutput>(
+			createBuildWorkflowTool({ ...context, runtimeSkills: skills }),
+			{ filePath },
+		);
+
+		expect(result).toMatchObject({
+			success: true,
+			workflowId: 'wf-1',
+			postBuildFlow: {
+				skillId: 'post-build-flow',
+				instructions: 'Load the post-build-flow skill with load_skill.',
+			},
+		});
+	});
 
 	it('hands one-off builds to the one-off-operations skill', async () => {
 		const source = 'workflow source from workspace';
@@ -4349,7 +4401,11 @@ describe('createBuildWorkflowTool', () => {
 	});
 
 	it('returns source file metadata and compiler findings on validation failures', async () => {
-		const { context, filePath } = makeContext({ source: 'invalid source' });
+		const prepare = vi.fn(async () => await Promise.resolve());
+		const { context, filePath } = makeContext({
+			source: 'invalid source',
+			overrides: { runtimeSkills: { ...createRuntimeSkillSource([]), prepare } },
+		});
 		vi.mocked(appendWorkflowSourceDiagnostics).mockImplementationOnce(
 			async (_context, _path, errors) =>
 				await Promise.resolve([
@@ -4387,6 +4443,8 @@ describe('createBuildWorkflowTool', () => {
 			],
 		});
 		expect(context.workflowService.createFromWorkflowJSON).not.toHaveBeenCalled();
+		expect(result.postBuildFlow).toBeUndefined();
+		expect(prepare).not.toHaveBeenCalled();
 	});
 
 	it('returns a wrapped mock output that only the host SDK reports', async () => {

@@ -18,6 +18,12 @@ import {
 } from '..';
 import type { AgentRuntimeConfig } from '../../runtime/loop/agent-runtime';
 import { Agent } from '../../sdk/agent';
+import type { AgentMessage, ContentToolCall } from '../../types/sdk/message';
+import {
+	detectJustLoadedSkills,
+	detectLoadedSkills,
+	detectSeenSkillVersions,
+} from '../loaded-skills';
 import { Tool } from '../../sdk/tool';
 import { isZodSchema } from '../../utils/zod';
 
@@ -31,6 +37,44 @@ function skillLoadText(output: unknown): string {
 }
 
 describe('runtime skills', () => {
+	it.each<Pick<ContentToolCall, 'toolName' | 'input'>>([
+		{
+			toolName: 'workflow_builder_build_workflow',
+			input: { filePath: 'workflow.ts' },
+		},
+		{
+			toolName: 'call_tool',
+			input: { tool: 'workflow_builder_build_workflow', arguments: { filePath: 'workflow.ts' } },
+		},
+	])('tracks the skill delivered by $toolName', ({ toolName, input }) => {
+		const messages: AgentMessage[] = [
+			{
+				role: 'assistant',
+				content: [
+					{
+						type: 'tool-call',
+						toolCallId: 'build',
+						toolName,
+						input,
+						state: 'resolved',
+						output: {
+							success: true,
+							postBuildFlow: {
+								skillId: 'post-build-flow',
+								instructions:
+									'[Skill id: "post-build-flow"]\n[Skill hash: "revision"]\n\nVerify the workflow.',
+							},
+						},
+					},
+				],
+			},
+		];
+
+		expect(detectJustLoadedSkills(messages)).toEqual(new Set(['post-build-flow']));
+		expect(detectLoadedSkills(messages)).toEqual(new Set(['post-build-flow']));
+		expect(detectSeenSkillVersions(messages)).toEqual(new Map([['post-build-flow', 'revision']]));
+	});
+
 	it('loads a SKILL.md that still uses the deprecated recommended_tools key', () => {
 		const result = parseRuntimeSkillMarkdown(`---
 name: legacy-skill

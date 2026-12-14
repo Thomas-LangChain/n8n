@@ -141,6 +141,14 @@ export function createSkillLoadTool(source: RuntimeSkillSource): BuiltTool {
 		.build();
 }
 
+export async function loadRuntimeSkillInstructions(
+	source: RuntimeSkillSource,
+	skillId: string,
+): Promise<string | undefined> {
+	const result = await loadSkill(source, { skillId });
+	return 'type' in result ? result.value[0]?.text : undefined;
+}
+
 async function loadSkill(
 	source: RuntimeSkillSource,
 	input: {

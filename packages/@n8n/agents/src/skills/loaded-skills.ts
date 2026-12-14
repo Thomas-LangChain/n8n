@@ -1,17 +1,15 @@
+import {
+	resolveBuilderToolName,
+	unwrapToolCatalogCall,
+	WORKFLOW_BUILDER_TOOL_NAMES,
+} from '@n8n/api-types';
+import { isRecord } from '@n8n/utils/is-record';
+
 import { isLlmMessage, isRuntimeSkillUpdate } from '../sdk/message';
 import { isMainSkillFilePath } from './tools';
 import { SKILL_LOAD_TOOL_NAME } from './types';
 import type { AgentMessage } from '../types/sdk/message';
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * Skill ids from the `load_skill` calls in one message that returned the skill body.
- * Only a body load returns `type: 'content'`. Failures and linked files return a
- * `success` object. A reference loaded by path is skipped: its id is not in the input.
- */
 function loadedSkillIds(message: AgentMessage): string[] {
 	return loadedSkills(message).map(({ id }) => id);
 }
@@ -19,9 +17,20 @@ function loadedSkillIds(message: AgentMessage): string[] {
 function loadedSkills(message: AgentMessage): Array<{ id: string; hash?: string }> {
 	if (!isLlmMessage(message) || message.role !== 'assistant') return [];
 	return message.content.flatMap((part) => {
-		if (part.type !== 'tool-call' || part.toolName !== SKILL_LOAD_TOOL_NAME) return [];
-		if (part.state !== 'resolved' || part.canceled || !isPlainObject(part.input)) return [];
-		if (!isPlainObject(part.output) || part.output.type !== 'content') return [];
+		if (part.type !== 'tool-call' || part.state !== 'resolved' || part.canceled) return [];
+		if (!isRecord(part.input) || !isRecord(part.output)) return [];
+		const { toolName, args } = unwrapToolCatalogCall(part.toolName, part.input);
+		if (
+			resolveBuilderToolName(toolName, args.action) === WORKFLOW_BUILDER_TOOL_NAMES.BUILD_WORKFLOW
+		) {
+			const { postBuildFlow, success } = part.output;
+			if (success !== true || !isRecord(postBuildFlow)) return [];
+			const { instructions, skillId } = postBuildFlow;
+			if (typeof instructions !== 'string' || typeof skillId !== 'string') return [];
+			if (readEnvelopeLine(instructions, SKILL_ID_LINE) !== skillId) return [];
+			return [{ id: skillId, hash: readEnvelopeLine(instructions, SKILL_HASH_LINE) }];
+		}
+		if (part.toolName !== SKILL_LOAD_TOOL_NAME || part.output.type !== 'content') return [];
 		const { filePath } = part.input;
 		if (
 			filePath !== undefined &&
@@ -42,15 +51,21 @@ const SKILL_HASH_LINE = /^\[Skill hash: ("(?:[^"\\]|\\.)*")\]$/m;
 function envelopeValue(value: unknown, line: RegExp): string | undefined {
 	if (!Array.isArray(value)) return undefined;
 	for (const block of value) {
-		if (!isPlainObject(block) || typeof block.text !== 'string') continue;
-		const match = line.exec(block.text);
-		if (!match) continue;
-		try {
-			const id: unknown = JSON.parse(match[1]);
-			if (typeof id === 'string') return id;
-		} catch {
-			// A malformed line is not a skill id.
-		}
+		if (!isRecord(block) || typeof block.text !== 'string') continue;
+		const value = readEnvelopeLine(block.text, line);
+		if (value !== undefined) return value;
+	}
+	return undefined;
+}
+
+function readEnvelopeLine(text: string, line: RegExp): string | undefined {
+	const match = line.exec(text);
+	if (!match) return undefined;
+	try {
+		const value: unknown = JSON.parse(match[1]);
+		if (typeof value === 'string') return value;
+	} catch {
+		return undefined;
 	}
 	return undefined;
 }
@@ -66,13 +81,13 @@ export function detectJustLoadedSkills(messages: readonly AgentMessage[]): Set<s
 	return new Set();
 }
 
-/** Skills that a `load_skill` call in the given messages loaded. */
+/** Skills loaded by tool results in the given messages. */
 export function detectLoadedSkills(messages: readonly AgentMessage[]): Set<string> {
 	return new Set(messages.flatMap(loadedSkillIds));
 }
 
 /**
- * The latest skill hash the model saw for each loaded skill, from `load_skill`
+ * The latest skill hash the model saw for each loaded skill, from tool
  * results and skill update notes. Null means a note told the model that the
  * skill is unavailable. A result without a hash line maps to undefined.
  */
