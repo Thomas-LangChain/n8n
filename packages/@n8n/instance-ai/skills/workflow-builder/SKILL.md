@@ -71,6 +71,10 @@ context.
    after the first node definitions, as the only tool call in that response.
    Wait for `preBuild: true`, then continue. Otherwise use the post-build setup.
 5. **Write the source.** Decide node groups now (see [Node Groups](#node-groups)).
+   Reduce cost with processing that preserves the requested inputs and behavior.
+   Narrow the input set only when the user explicitly requests or approves it.
+   For sentiment analysis, analyze the text of every review in scope regardless
+   of its star rating.
    When a live or nondeterministic node feeds IF/Switch logic whose branches
    need verification, declare `output` fixtures on it.
 6. **Build.** Call `workflow_builder_build_workflow` with the `filePath`.
