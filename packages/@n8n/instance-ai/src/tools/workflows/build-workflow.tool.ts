@@ -5,7 +5,7 @@ import {
 	instanceAiConfirmationSeveritySchema,
 	instanceAiNodeVersionChangesResultSchema,
 } from '@n8n/api-types';
-import { Tool } from '@n8n/agents';
+import { loadRuntimeSkillInstructions, Tool } from '@n8n/agents';
 import { hasPlaceholderDeep } from '@n8n/utils/placeholder';
 import { SDK_IMPORTABLE_FUNCTIONS, type WorkflowJSON } from '@n8n/workflow-sdk';
 import { nanoid } from 'nanoid';
@@ -350,16 +350,17 @@ export function autoImportMissingSdkSymbols(
 const POST_BUILD_FLOW_SKILL_ID = 'post-build-flow';
 const ONE_OFF_OPERATIONS_SKILL_ID = 'one-off-operations';
 
-function followInstructionsClause(skillId: string): string {
+function followInstructionsClause(skillId: string, loaded: boolean): string {
+	if (loaded) return `Follow the included ${skillId} instructions`;
 	return `Load the ${skillId} skill with load_skill now and follow it`;
 }
 
-function oneOffOperationsGuidance(): string {
-	return `This one-off build is not complete yet. ${followInstructionsClause(ONE_OFF_OPERATIONS_SKILL_ID)}. Simulated verification is NOT required and NOT the completion criterion: route setup if needed, then run the workflow live with the user’s approval, read back the actual node output, and report only what you read. Offer to keep or delete the workflow when the operation is done.`;
+function oneOffOperationsGuidance(loaded: boolean): string {
+	return `This one-off build is not complete yet. ${followInstructionsClause(ONE_OFF_OPERATIONS_SKILL_ID, loaded)}. Simulated verification is NOT required and NOT the completion criterion: route setup if needed, then run the workflow live with the user’s approval, read back the actual node output, and report only what you read. Offer to keep or delete the workflow when the operation is done.`;
 }
 
-function postBuildFlowGuidance(): string {
-	return `This direct build is not complete yet. ${followInstructionsClause(POST_BUILD_FLOW_SKILL_ID)} before verification, setup, error-workflow follow-up, publishing, testing, or any final user-visible summary. Follow-up order is verification/setup first, then mocked/no-mock live-test when latest verification used mocks or simulations, then generic testing prompts. Until a non-simulated execution succeeds, never offer publishing as an alternative to the live test. A user-run execution counts only after \`list_executions\` and \`get_execution\` confirm that it succeeded and ran the required path; the user's statement alone is not execution evidence. Honor an explicit publish request before live execution only after warning that the live path remains untested. Offer the explicit error-workflow opt-in for direct new primary workflows only after the primary workflow is successfully published. Do not replace the error-workflow opt-in with a generic add-anything, publish, or test question.`;
+function postBuildFlowGuidance(loaded: boolean): string {
+	return `This direct build is not complete yet. ${followInstructionsClause(POST_BUILD_FLOW_SKILL_ID, loaded)} before verification, setup, error-workflow follow-up, publishing, testing, or any final user-visible summary. Follow-up order is verification/setup first, then mocked/no-mock live-test when latest verification used mocks or simulations, then generic testing prompts. Until a non-simulated execution succeeds, never offer publishing as an alternative to the live test. A user-run execution counts only after \`list_executions\` and \`get_execution\` confirm that it succeeded and ran the required path; the user's statement alone is not execution evidence. Honor an explicit publish request before live execution only after warning that the live path remains untested. Offer the explicit error-workflow opt-in for direct new primary workflows only after the primary workflow is successfully published. Do not replace the error-workflow opt-in with a generic add-anything, publish, or test question.`;
 }
 
 function followUpInstructions(skillId: string): string {
@@ -373,7 +374,7 @@ const postBuildFlowOutputSchema = z.discriminatedUnion('skillId', [
 		skillId: z.literal(POST_BUILD_FLOW_SKILL_ID),
 		reason: z.literal('direct-build-succeeded'),
 		guidance: z.string(),
-		/** Tells the agent where the follow-up skill instructions are. */
+		/** The follow-up skill body or instructions to load it. */
 		instructions: z.string(),
 	}),
 	z.object({
@@ -385,23 +386,37 @@ const postBuildFlowOutputSchema = z.discriminatedUnion('skillId', [
 	}),
 ]);
 
-function directPostBuildFlowHandoff(
+async function directPostBuildFlowHandoff(
+	context: InstanceAiContext,
 	isAuxiliarySupportingWorkflow: boolean,
 	outcome: WorkflowBuildOutcome,
-): z.infer<typeof postBuildFlowOutputSchema> | undefined {
+): Promise<z.infer<typeof postBuildFlowOutputSchema> | undefined> {
 	if (isAuxiliarySupportingWorkflow) return undefined;
 
 	// One-off instructions only apply when the workflow can actually run — their
 	// completion criterion is a live run. A triggerless or otherwise unrunnable
 	// build falls back to the standard post-build flow, which handles
 	// not_verifiable outcomes.
-	if (outcome.executionIntent === 'one-off' && outcome.verificationReadiness?.status === 'ready') {
+	const oneOff =
+		outcome.executionIntent === 'one-off' && outcome.verificationReadiness?.status === 'ready';
+	const skillId = oneOff ? ONE_OFF_OPERATIONS_SKILL_ID : POST_BUILD_FLOW_SKILL_ID;
+	let instructions: string | undefined;
+	if (context.runtimeSkills) {
+		try {
+			instructions = await loadRuntimeSkillInstructions(context.runtimeSkills, skillId);
+		} catch (error) {
+			context.logger.debug('Could not load the post-build skill', { skillId, error });
+		}
+	}
+	const loaded = instructions !== undefined;
+
+	if (oneOff) {
 		return {
 			required: true,
 			skillId: ONE_OFF_OPERATIONS_SKILL_ID,
 			reason: 'direct-one-off-build-succeeded',
-			guidance: oneOffOperationsGuidance(),
-			instructions: followUpInstructions(ONE_OFF_OPERATIONS_SKILL_ID),
+			guidance: oneOffOperationsGuidance(loaded),
+			instructions: instructions ?? followUpInstructions(skillId),
 		};
 	}
 
@@ -409,8 +424,8 @@ function directPostBuildFlowHandoff(
 		required: true,
 		skillId: POST_BUILD_FLOW_SKILL_ID,
 		reason: 'direct-build-succeeded',
-		guidance: postBuildFlowGuidance(),
-		instructions: followUpInstructions(POST_BUILD_FLOW_SKILL_ID),
+		guidance: postBuildFlowGuidance(loaded),
+		instructions: instructions ?? followUpInstructions(skillId),
 	};
 }
 
@@ -1680,7 +1695,6 @@ export function createBuildWorkflowTool(context: InstanceAiContext) {
 						grouping,
 						summary,
 					});
-					const postBuildFlow = directPostBuildFlowHandoff(isAuxiliarySupportingWorkflow, outcome);
 
 					await promoteMainWorkflow(context, saved.id);
 					await reportWorkflowBuildOutcome(context, outcome, {
@@ -1715,6 +1729,12 @@ export function createBuildWorkflowTool(context: InstanceAiContext) {
 								}
 							: {}),
 					});
+
+					const postBuildFlow = await directPostBuildFlowHandoff(
+						context,
+						isAuxiliarySupportingWorkflow,
+						outcome,
+					);
 
 					return {
 						success: true,

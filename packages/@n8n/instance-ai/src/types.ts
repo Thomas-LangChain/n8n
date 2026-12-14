@@ -2098,6 +2098,7 @@ export interface InstanceAiEngineSetup {
 }
 
 export interface InstanceAiContext {
+	runtimeSkills?: RuntimeSkillSource;
 	userId: string;
 	/**
 	 * Trace handle for the current agent run, threaded in from the orchestration

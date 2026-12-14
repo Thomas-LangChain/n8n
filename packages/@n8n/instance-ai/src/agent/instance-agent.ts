@@ -101,12 +101,21 @@ export async function createInstanceAgent(
 		orchestrationContext.modelId = modelId;
 	}
 
+	// The agents module owns the builder skills that are generated from its config schema.
+	const builderSkills = context.builderDelegate?.getRuntimeSkills() ?? [];
+	const baseSkills = orchestrationContext?.skills;
+	const skills =
+		baseSkills && builderSkills.length > 0
+			? extendRuntimeSkillSource(baseSkills, builderSkills)
+			: baseSkills;
+
 	// Thread the trace handle in so domain tools (e.g. workflow_builder_build_workflow) can emit
 	// explicit child runs that land on the active trace — orchestration tools
 	// (e.g. verify) already get it via OrchestrationContext.
 	const domainContext: InstanceAiContext = {
 		...context,
 		tracing: orchestrationContext?.tracing,
+		runtimeSkills: skills,
 		// Auto mode holds the telemetry of its review probe until the card shows.
 		...(context.approvalReviewer && context.trackTelemetry
 			? { trackTelemetry: holdProbeTelemetry(context.trackTelemetry) }
@@ -306,13 +315,6 @@ export async function createInstanceAgent(
 			);
 		}
 	}
-	// The agents module owns the builder skills that are generated from its config schema.
-	const builderSkills = context.builderDelegate?.getRuntimeSkills() ?? [];
-	const baseSkills = orchestrationContext?.skills;
-	const skills =
-		baseSkills && builderSkills.length > 0
-			? extendRuntimeSkillSource(baseSkills, builderSkills)
-			: baseSkills;
 	if (telemetry) {
 		agent.telemetry(telemetry);
 	}

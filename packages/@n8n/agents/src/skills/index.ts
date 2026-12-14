@@ -52,6 +52,7 @@ export {
 } from './prompt';
 export {
 	createSkillLoadTool,
+	loadRuntimeSkillInstructions,
 	findRuntimeSkillEntry,
 	isMainSkillFilePath,
 	createRuntimeSkillTools,
