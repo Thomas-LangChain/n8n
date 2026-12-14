@@ -205,7 +205,7 @@ describe('n8n-docs tool', () => {
 
 		expect(fetchMock).toHaveBeenCalledWith(
 			N8N_DOCS_REGISTRY_URL,
-			expect.objectContaining({ redirect: 'follow' }),
+			expect.objectContaining({ redirect: 'manual' }),
 		);
 		expect(result.documents?.[0].title).toBe('Google: OAuth2 single service');
 		expect(result.documents?.[0].url).toBe(PUBLIC_GOOGLE_OAUTH_URL);
@@ -392,6 +392,96 @@ describe('n8n-docs tool', () => {
 		expect(result.documents?.[0].content).toContain('Figma developer apps');
 	});
 
+	it('searches and reads canonical articles from nested catalogs when one catalog fails', async () => {
+		const buildCatalog = 'https://docs.n8n.io/build/llms.txt';
+		const dataCatalog = 'https://docs.n8n.io/build/work-with-data/llms.txt';
+		const publicUrl = 'https://docs.n8n.io/build/work-with-data/data-tables/';
+		const articleUrl = 'https://docs.n8n.io/build/work-with-data/data-tables.md';
+		const fetchMock = stubFetchWithMap({
+			[N8N_DOCS_REGISTRY_URL]: `${REGISTRY}
+- [Build catalog](${buildCatalog})
+- [Unavailable catalog](https://docs.n8n.io/unavailable/llms.txt)`,
+			[buildCatalog]: '- [Data tables catalog](work-with-data/llms.txt)',
+			[dataCatalog]: `- [Root catalog](${N8N_DOCS_REGISTRY_URL})
+- [Data tables](data-tables/)
+- [Data tables](${publicUrl})`,
+			[articleUrl]: '# Data tables\n\nStore structured data.',
+		});
+		const tool = createN8nDocsTool(createMockContext());
+
+		const result = await executeTool<N8nDocsToolResult>(tool, {
+			action: 'search',
+			query: 'Data tables',
+		});
+		const lookup = await executeTool<N8nDocsToolResult>(tool, {
+			action: 'lookup',
+			documentationUrl: publicUrl,
+			maxPages: 1,
+		});
+		const read = await executeTool<N8nDocsToolResult>(tool, { action: 'read', url: publicUrl });
+
+		expect(result.matches?.map((match) => match.url)).toEqual([publicUrl]);
+		expect(result.hint).toContain('coverage is incomplete');
+		expect(lookup.documents?.[0].url).toBe(publicUrl);
+		expect(fetchMock.mock.calls.map(([input]) => getFetchUrl(input))).toEqual([
+			N8N_DOCS_REGISTRY_URL,
+			buildCatalog,
+			'https://docs.n8n.io/unavailable/llms.txt',
+			dataCatalog,
+			articleUrl,
+			articleUrl,
+		]);
+		expect(read.documents?.[0].content).toContain('Store structured data.');
+		expect(read.hint).toContain('coverage is incomplete');
+	});
+
+	it('keeps registry articles when a catalog redirects outside the docs origin', async () => {
+		const catalog = 'https://docs.n8n.io/build/llms.txt';
+		const destination = 'https://example.com/llms.txt';
+		const fetchMock = vi.fn(async (input: string | URL | Request) => {
+			const url = getFetchUrl(input);
+			if (url === catalog) {
+				return new Response(null, { status: 302, headers: { location: destination } });
+			}
+			return createResponse(url, `${REGISTRY}\n- [Build catalog](${catalog})`);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const tool = createN8nDocsTool(createMockContext());
+
+		const result = await executeTool<N8nDocsToolResult>(tool, {
+			action: 'search',
+			query: 'Figma',
+		});
+
+		expect(result.matches?.[0].url).toBe(PUBLIC_FIGMA_CREDENTIALS_URL);
+		expect(result.hint).toContain('coverage is incomplete');
+		expect(fetchMock.mock.calls.map(([input]) => getFetchUrl(input))).toEqual([
+			N8N_DOCS_REGISTRY_URL,
+			catalog,
+		]);
+	});
+
+	it('labels lookup matches as fallback when the requested page cannot be read', async () => {
+		stubFetchWithMap({
+			[N8N_DOCS_REGISTRY_URL]: REGISTRY,
+			[CREATE_EDIT_URL]: '# Create and edit credentials',
+		});
+		const tool = createN8nDocsTool(createMockContext());
+
+		const result = await executeTool<N8nDocsToolResult>(tool, {
+			action: 'lookup',
+			documentationUrl: PUBLIC_FIGMA_CREDENTIALS_URL,
+			intent: 'credential-setup',
+			maxPages: 2,
+		});
+
+		expect(result.documents?.map((doc) => doc.url)).toEqual([PUBLIC_CREATE_EDIT_URL]);
+		expect(result.matches?.find((match) => match.url === PUBLIC_CREATE_EDIT_URL)?.reason).toMatch(
+			/^fallback:/,
+		);
+		expect(result.hint).toContain('The requested docs page could not be found or read.');
+	});
+
 	it('read rejects URLs outside docs.n8n.io', async () => {
 		stubFetchWithMap({ [N8N_DOCS_REGISTRY_URL]: REGISTRY });
 		const tool = createN8nDocsTool(createMockContext());
@@ -438,7 +528,7 @@ describe('n8n-docs tool', () => {
 
 		expect(fetchMock).toHaveBeenCalledWith(
 			GOOGLE_OAUTH_URL,
-			expect.objectContaining({ redirect: 'follow' }),
+			expect.objectContaining({ redirect: 'manual' }),
 		);
 		expect(result.url).toBe(PUBLIC_GOOGLE_OAUTH_URL);
 		expect(result.documents?.[0].url).toBe(PUBLIC_GOOGLE_OAUTH_URL);
@@ -458,7 +548,7 @@ describe('n8n-docs tool', () => {
 
 		expect(fetchMock).toHaveBeenCalledWith(
 			FIGMA_CREDENTIALS_URL,
-			expect.objectContaining({ redirect: 'follow' }),
+			expect.objectContaining({ redirect: 'manual' }),
 		);
 		expect(result.url).toBe(PUBLIC_FIGMA_CREDENTIALS_URL);
 		expect(result.documents?.[0].url).toBe(PUBLIC_FIGMA_CREDENTIALS_URL);
