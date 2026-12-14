@@ -55,12 +55,13 @@ function clamp(value: number | undefined, fallback: number, max: number): number
 	return Math.min(value, max);
 }
 
-function toPublicMatch(match: N8nDocsMatch): N8nDocsMatch {
+function toPublicMatch(match: N8nDocsMatch, fallback: boolean): N8nDocsMatch {
 	const publicUrl = toPublicDocsUrl(match.url);
 	return {
 		...match,
 		url: publicUrl,
 		path: new URL(publicUrl).pathname,
+		...(fallback ? { reason: `fallback: ${match.reason}` } : {}),
 	};
 }
 
@@ -109,17 +110,30 @@ async function handleSearch(
 	const registry = await getN8nDocsRegistry(context, abortSignal);
 	if (!registry.registry) return emptyLookupResult(input, registry);
 
+	const docsRegistry = registry.registry;
 	const maxResults = clamp(input.maxResults, DEFAULT_MAX_RESULTS, MAX_RESULTS);
 	const ranked = await withResolvedDocumentationUrl(context, input);
-	const matches = rankN8nDocsEntries(registry.registry.entries, ranked).slice(0, maxResults);
+	const matches = rankN8nDocsEntries(docsRegistry.entries, ranked).slice(0, maxResults);
+	const requestedUrl = ranked.documentationUrl
+		? normalizeDocsUrl(ranked.documentationUrl)
+		: undefined;
+	const fallback =
+		ranked.documentationUrl !== undefined &&
+		(!requestedUrl || !docsRegistry.byUrl.has(requestedUrl));
+	const hint = [
+		registry.hint,
+		fallback ? 'The requested docs URL is absent from the registry.' : undefined,
+	]
+		.filter(Boolean)
+		.join(' ');
 
 	return {
 		query: getLookupQuery(input),
 		intent: input.intent ?? 'general',
 		registryUrl: N8N_DOCS_REGISTRY_URL,
-		registryFetchedAt: registry.registry.fetchedAt,
-		matches: matches.map(toPublicMatch),
-		...(registry.hint ? { hint: registry.hint } : {}),
+		registryFetchedAt: docsRegistry.fetchedAt,
+		matches: matches.map((match) => toPublicMatch(match, fallback)),
+		...(hint ? { hint } : {}),
 	};
 }
 
@@ -142,6 +156,10 @@ async function handleLookup(
 	const pagesToRead = pickLookupMatches(matches, maxPages);
 	const documents: N8nDocsDocument[] = [];
 	const readErrors: string[] = [];
+	const requestedUrl = ranked.documentationUrl
+		? normalizeDocsUrl(ranked.documentationUrl)
+		: undefined;
+	let readRequestedPage = false;
 
 	const readResults = await Promise.allSettled(
 		pagesToRead.map(async (match) => await readN8nDocsEntry(match, maxContentLength, abortSignal)),
@@ -152,6 +170,7 @@ async function handleLookup(
 		if (!match) continue;
 		if (result.status === 'fulfilled') {
 			documents.push(result.value);
+			readRequestedPage ||= match.url === requestedUrl;
 		} else if (isAbortError(result.reason) || abortSignal?.aborted) {
 			throw result.reason instanceof Error
 				? result.reason
@@ -161,8 +180,12 @@ async function handleLookup(
 		}
 	}
 
+	const fallback = ranked.documentationUrl !== undefined && !readRequestedPage;
 	const hints = [
 		registry.hint,
+		fallback
+			? 'The requested docs page could not be found or read. Any other pages are fallback results.'
+			: undefined,
 		readErrors.length ? `Some docs pages could not be read: ${readErrors.join('; ')}` : undefined,
 	].filter((hint): hint is string => typeof hint === 'string' && hint.length > 0);
 
@@ -171,7 +194,9 @@ async function handleLookup(
 		intent: input.intent ?? 'general',
 		registryUrl: N8N_DOCS_REGISTRY_URL,
 		registryFetchedAt: registry.registry.fetchedAt,
-		matches: pagesToRead.map(toPublicMatch),
+		matches: pagesToRead.map((match) =>
+			toPublicMatch(match, fallback && match.url !== requestedUrl),
+		),
 		documents,
 		...(hints.length ? { hint: hints.join(' ') } : {}),
 	};

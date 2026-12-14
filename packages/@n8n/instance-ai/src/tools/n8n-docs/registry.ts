@@ -1,4 +1,5 @@
 import { isAbortError } from '@n8n/agents';
+import { fetchFollowingRedirects } from '@n8n/ai-utilities/follow-redirects';
 import { getErrorMessage } from '@n8n/utils/errors/get-error-message';
 
 import type { Logger } from '../../logger';
@@ -10,6 +11,10 @@ export const N8N_DOCS_REGISTRY_URL = `${N8N_DOCS_ORIGIN}/llms.txt`;
 const REGISTRY_CACHE_TTL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
 const REGISTRY_MAX_BYTES = 1_000_000;
+const MAX_SECTION_CATALOGS = 128;
+const CATALOG_BATCH_SIZE = 8;
+const MAX_REDIRECTS = 5;
+const INCOMPLETE_REGISTRY_HINT = 'n8n docs registry coverage is incomplete.';
 
 export interface N8nDocsRegistryEntry {
 	title: string;
@@ -28,6 +33,7 @@ export interface ParsedN8nDocsRegistry {
 	entries: N8nDocsRegistryEntry[];
 	byUrl: Map<string, N8nDocsRegistryEntry>;
 	fetchedAt: string;
+	incomplete?: boolean;
 }
 
 export interface N8nDocsRegistryResult {
@@ -50,26 +56,30 @@ let registryCache: ParsedN8nDocsRegistry | undefined;
 let registryFetchedAtMs = 0;
 let registryFetchPromise: Promise<ParsedN8nDocsRegistry> | undefined;
 
-function parseDocsUrl(rawUrl: string): URL | undefined {
+function parseDocsUrl(rawUrl: string, baseUrl?: string): URL | undefined {
 	let parsed: URL;
 	try {
-		parsed = new URL(rawUrl);
+		parsed = new URL(rawUrl, baseUrl);
 	} catch {
 		return undefined;
 	}
 
-	if (parsed.protocol !== 'https:' || parsed.hostname !== 'docs.n8n.io') return undefined;
+	if (parsed.origin !== N8N_DOCS_ORIGIN || parsed.username || parsed.password) return undefined;
 
 	parsed.hash = '';
 	parsed.search = '';
 	return parsed;
 }
 
+function isCatalogUrl(url: URL): boolean {
+	return url.pathname.replace(/\/$/, '').endsWith('/llms.txt');
+}
+
 export function normalizeDocsUrl(rawUrl: string): string | undefined {
 	const parsed = parseDocsUrl(rawUrl);
 	if (!parsed) return undefined;
 
-	if (parsed.pathname === '/') return undefined;
+	if (parsed.pathname === '/' || isCatalogUrl(parsed)) return undefined;
 
 	if (parsed.pathname.endsWith('/')) {
 		parsed.pathname = `${parsed.pathname.slice(0, -1)}.md`;
@@ -81,33 +91,8 @@ export function normalizeDocsUrl(rawUrl: string): string | undefined {
 }
 
 export function getDocsUrlCandidates(rawUrl: string): string[] {
-	const parsed = parseDocsUrl(rawUrl);
-	if (!parsed) return [];
-
-	const candidates = new Set<string>();
-	const addCandidate = (pathname: string) => {
-		const candidate = new URL(parsed.toString());
-		candidate.pathname = pathname;
-		candidates.add(candidate.toString());
-	};
-
-	const { pathname } = parsed;
-	if (pathname === '/') {
-		return [];
-	}
-
-	if (pathname.endsWith('.md')) {
-		addCandidate(pathname);
-	} else if (pathname.endsWith('/')) {
-		const pathWithoutTrailingSlash = pathname.slice(0, -1);
-		if (pathWithoutTrailingSlash.length > 0) {
-			addCandidate(`${pathWithoutTrailingSlash}.md`);
-		}
-	} else {
-		addCandidate(`${pathname}.md`);
-	}
-
-	return [...candidates];
+	const url = normalizeDocsUrl(rawUrl);
+	return url ? [url] : [];
 }
 
 export function toPublicDocsUrl(rawUrl: string): string {
@@ -130,15 +115,17 @@ export function toPublicDocsUrl(rawUrl: string): string {
 	return parsed.toString();
 }
 
-function normalizeAllowedDocsFetchUrl(rawUrl: string): string | undefined {
-	return parseDocsUrl(rawUrl)?.toString();
-}
-
 export function parseN8nDocsRegistry(
 	registryText: string,
 	fetchedAt: string,
 ): ParsedN8nDocsRegistry {
-	const entries: N8nDocsRegistryEntry[] = [];
+	const { entries } = parseCatalog(registryText, N8N_DOCS_REGISTRY_URL);
+	return { entries: [...entries.values()], byUrl: entries, fetchedAt };
+}
+
+function parseCatalog(registryText: string, catalogUrl: string) {
+	const entries = new Map<string, N8nDocsRegistryEntry>();
+	const catalogs = new Set<string>();
 	let section = '';
 
 	for (const line of registryText.split(/\r?\n/)) {
@@ -148,24 +135,20 @@ export function parseN8nDocsRegistry(
 			continue;
 		}
 
-		const match = /^-\s+\[([^\]]+)]\((https:\/\/docs\.n8n\.io\/[^)]+)\)/.exec(line);
+		const match = /^\s*-\s+\[([^\]]+)]\(([^)]+)\)/.exec(line);
 		if (!match?.[1] || !match[2]) continue;
-		const normalizedUrl = normalizeDocsUrl(match[2]);
-		if (!normalizedUrl) continue;
-		const url = new URL(normalizedUrl);
-		entries.push({
-			title: match[1],
-			url: normalizedUrl,
-			path: url.pathname,
-			section,
-		});
+		const link = parseDocsUrl(match[2], catalogUrl);
+		if (!link) continue;
+		if (isCatalogUrl(link)) {
+			catalogs.add(link.toString());
+			continue;
+		}
+		const url = normalizeDocsUrl(link.toString());
+		if (!url || entries.has(url)) continue;
+		entries.set(url, { title: match[1], url, path: new URL(url).pathname, section });
 	}
 
-	return {
-		entries,
-		byUrl: new Map(entries.map((entry) => [entry.url, entry])),
-		fetchedAt,
-	};
+	return { entries, catalogs };
 }
 
 async function fetchText(
@@ -177,13 +160,23 @@ async function fetchText(
 		? AbortSignal.any([timeoutSignal, options.abortSignal])
 		: timeoutSignal;
 
-	const response = await globalThis.fetch(url, {
-		headers: { accept: 'text/markdown,text/plain,*/*' },
-		redirect: 'follow',
-		signal,
-	});
+	let requestedUrl = url;
+	const response = await fetchFollowingRedirects(
+		globalThis.fetch,
+		url,
+		{ headers: { accept: 'text/markdown,text/plain,*/*' }, signal },
+		{
+			maxRedirects: MAX_REDIRECTS,
+			onBeforeHop: (destination) => {
+				if (!parseDocsUrl(destination)) {
+					throw new Error('Docs request redirected outside docs.n8n.io');
+				}
+				requestedUrl = destination;
+			},
+		},
+	);
 
-	const finalUrl = normalizeAllowedDocsFetchUrl(response.url || url);
+	const finalUrl = parseDocsUrl(response.url || requestedUrl)?.toString();
 	if (!finalUrl) {
 		throw new Error('Docs request redirected outside docs.n8n.io');
 	}
@@ -213,15 +206,64 @@ async function fetchText(
 
 async function fetchRegistry(abortSignal?: AbortSignal): Promise<ParsedN8nDocsRegistry> {
 	const fetchedAt = new Date().toISOString();
-	const response = await fetchText(N8N_DOCS_REGISTRY_URL, {
+	const options = {
 		maxLength: REGISTRY_MAX_BYTES,
 		maxBytes: REGISTRY_MAX_BYTES,
 		abortSignal,
-	});
-	const registry = parseN8nDocsRegistry(response.text, fetchedAt);
-	if (registry.entries.length === 0) {
+	};
+	const root = await fetchText(N8N_DOCS_REGISTRY_URL, options);
+	const { entries, catalogs } = parseCatalog(root.text, root.url);
+	const visited = new Set([N8N_DOCS_REGISTRY_URL, root.url]);
+	const queue: string[] = [];
+	let incomplete = root.truncated;
+	const enqueue = (links: Set<string>) => {
+		for (const link of links) {
+			if (visited.has(link)) continue;
+			if (queue.length >= MAX_SECTION_CATALOGS) {
+				incomplete = true;
+				break;
+			}
+			visited.add(link);
+			queue.push(link);
+		}
+	};
+	enqueue(catalogs);
+
+	const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+	const catalogSignal = abortSignal ? AbortSignal.any([timeout, abortSignal]) : timeout;
+	let offset = 0;
+	while (offset < queue.length) {
+		abortSignal?.throwIfAborted();
+		if (timeout.aborted) {
+			incomplete = true;
+			break;
+		}
+		const batch = queue.slice(offset, offset + CATALOG_BATCH_SIZE);
+		offset += batch.length;
+		const results = await Promise.allSettled(
+			batch.map(async (url) => await fetchText(url, { ...options, abortSignal: catalogSignal })),
+		);
+		abortSignal?.throwIfAborted();
+		for (const result of results) {
+			if (result.status === 'rejected') {
+				incomplete = true;
+				continue;
+			}
+			const catalog = result.value;
+			visited.add(catalog.url);
+			const parsed = parseCatalog(catalog.text, catalog.url);
+			incomplete ||= catalog.truncated || (parsed.entries.size === 0 && parsed.catalogs.size === 0);
+			for (const [url, entry] of parsed.entries) {
+				if (!entries.has(url)) entries.set(url, entry);
+			}
+			enqueue(parsed.catalogs);
+		}
+	}
+
+	if (entries.size === 0) {
 		throw new Error('n8n docs registry was empty');
 	}
+	const registry = { entries: [...entries.values()], byUrl: entries, fetchedAt, incomplete };
 	registryCache = registry;
 	registryFetchedAtMs = Date.now();
 	return registry;
@@ -233,7 +275,10 @@ export async function getN8nDocsRegistry(
 ): Promise<N8nDocsRegistryResult> {
 	const now = Date.now();
 	if (registryCache && now - registryFetchedAtMs < REGISTRY_CACHE_TTL_MS) {
-		return { registry: registryCache };
+		return {
+			registry: registryCache,
+			hint: registryCache.incomplete ? INCOMPLETE_REGISTRY_HINT : undefined,
+		};
 	}
 
 	try {
@@ -242,7 +287,7 @@ export async function getN8nDocsRegistry(
 		const registry = abortSignal
 			? await fetchRegistry(abortSignal)
 			: await (registryFetchPromise ??= fetchRegistry());
-		return { registry };
+		return { registry, hint: registry.incomplete ? INCOMPLETE_REGISTRY_HINT : undefined };
 	} catch (error) {
 		if (isAbortError(error) || abortSignal?.aborted) {
 			throw error;
@@ -252,7 +297,7 @@ export async function getN8nDocsRegistry(
 		if (registryCache) {
 			return {
 				registry: registryCache,
-				hint: `Using cached n8n docs registry because refresh failed: ${message}`,
+				hint: `Using cached n8n docs registry because refresh failed: ${message}${registryCache.incomplete ? ` ${INCOMPLETE_REGISTRY_HINT}` : ''}`,
 			};
 		}
 		return { error: message, hint: `Could not load n8n docs registry: ${message}` };
