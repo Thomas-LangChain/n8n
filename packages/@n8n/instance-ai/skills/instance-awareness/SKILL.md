@@ -29,8 +29,10 @@ had, or restarting work it had already finished.
 
 ## Read in this order — cheapest first
 
-Each rung answers a narrower question at a higher cost. Stop at the first one
-that answers yours. Do not start at the bottom.
+For a narrow request, stop at the first rung that answers the question.
+For a complete activity report, use the requested time range to decide when
+you have read enough. A confirmation to finish a partial report carries
+forward the range of that report.
 
 ### 0. The block you were already given
 
@@ -57,6 +59,19 @@ back.
 Use `expand` when a line is interesting but thin: a save you want the detail of,
 or a workflow you want the history of. An id that no longer resolves is ordinary
 — entries are pruned — so carry on rather than treating it as an error.
+
+For a complete report, fill unread gaps with consecutive `list` pages. Keep
+the same category and resource filters throughout. Pass the oldest entry ID
+from each page as `beforeId` for the next page. Continue until you reach the
+start of the requested range or exhaust the available history. Individual ID
+lookups can locate older entries but leave gaps between them.
+
+Use all entries in the range, including those on the last page needed to
+reach the boundary. Deduplicate by entry ID and group changes by workflow
+when appropriate. Use later deletion entries when describing what exists now.
+Deliver the report in the same turn once the user requests or confirms it.
+If a tool error or limit prevents completion, give the covered and unread
+time ranges and explain the blocker.
 
 The log covers workflow and credential changes. It does not record runs; those
 come from the block, and `get_execution` has the detail.
