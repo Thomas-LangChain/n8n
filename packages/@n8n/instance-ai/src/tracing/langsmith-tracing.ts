@@ -1812,6 +1812,9 @@ async function getTraceRuntimeVersions(): Promise<TraceRuntimeVersions> {
 async function buildBaseMetadata(
 	options: CreateInstanceAiTraceContextOptions,
 ): Promise<Record<string, unknown>> {
+	const environment = process.env.LANGSMITH_ENVIRONMENT?.trim();
+	const revisionId = process.env.LANGSMITH_REVISION_ID?.trim();
+
 	return {
 		thread_id: options.threadId,
 		'langsmith.metadata.thread_id': options.threadId,
@@ -1838,6 +1841,8 @@ async function buildBaseMetadata(
 		...(options.modelId !== undefined
 			? { model_id: serializeModelIdForTrace(options.modelId) }
 			: {}),
+		...(environment ? { environment } : {}),
+		...(revisionId ? { revision_id: revisionId } : {}),
 		...options.metadata,
 	};
 }

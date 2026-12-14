@@ -59,6 +59,16 @@ For built-in providers, the setup service recognizes `ANTHROPIC_API_KEY`,
 | `LANGSMITH_ENDPOINT` / `LANGCHAIN_ENDPOINT` | string | unset | Optional direct LangSmith endpoint override. |
 | `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` | boolean | unset | LangSmith SDK tracing flags. `false` disables tracing; `true` enables direct tracing when direct LangSmith credentials or endpoints are configured. |
 | `LANGSMITH_PROJECT` / `LANGCHAIN_PROJECT` | string | `instance-ai` | LangSmith project for product traces. `LANGSMITH_PROJECT` takes precedence. |
+| `LANGSMITH_ENVIRONMENT` | string | unset | Stable deployment label for the `environment` trace field. |
+| `LANGSMITH_REVISION_ID` | string | unset | Source commit SHA for the `revision_id` trace field. |
+
+Set `LANGSMITH_ENVIRONMENT` in the n8n runtime from the deployment system's
+environment label. Record the exact source commit SHA when you build the
+artifact. Pass that SHA to the runtime as `LANGSMITH_REVISION_ID` when you deploy
+the artifact.
+
+Turn, resume, and internal operation roots include these fields when configured.
+Caller-supplied trace metadata takes precedence for matching keys.
 
 ### Feature gates
 
