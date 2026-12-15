@@ -106,7 +106,7 @@ export const WORKFLOW_BUILDER_CUES: ContextCueSet = {
 		},
 		{
 			id: 'mock-output-sample-files',
-			text: "Never write file bytes or base64 in mock `output` or `fixtureOverrides`. Use `{ $sampleFile: 'image/png' }` where a field holds base64 file data, or `$binary: { data: 'image/png' }` on an item for a binary property. Supported types: `image/png`, `image/jpeg`, `audio/mpeg`, `application/pdf`.",
+			text: "Supply sample files in verification `fixtureOverrides`. Use `{ $sampleFile: 'image/png' }` for a base64 JSON field or `$binary: { data: 'text/csv' }` for a binary property. Samples support PNG, JPEG, MP3, PDF, CSV, XLSX, and plain text.",
 			appliesWhen:
 				'Writing mock output for a node that returns an image, audio, PDF or other file, either as base64 in a field or as a binary property.',
 		},

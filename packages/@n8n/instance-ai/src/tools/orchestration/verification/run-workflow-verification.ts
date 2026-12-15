@@ -23,6 +23,7 @@ export async function runWorkflowVerification(args: WorkflowVerificationRunArgs)
 
 	const analysis = analyzeVerificationResult({
 		result,
+		workflow: args.workflow,
 		buildOutcome: args.buildOutcome,
 		simulatedNodes: prepared.simulatedNodes,
 		haltedGateNames: prepared.haltedGateNames,

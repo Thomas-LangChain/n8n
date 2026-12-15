@@ -102,7 +102,7 @@ export const verifyBuiltWorkflowInputSchema = z.object({
 		.record(z.array(z.record(z.unknown())))
 		.optional()
 		.describe(
-			'Optional per-run output fixtures keyed by node name. Only nodes already classified as simulated in the build outcome may be overridden. Use this for alternate deterministic scenarios, not raw trigger input. ' +
+			'Optional per-run output fixtures keyed by node name. Only nodes already classified as simulated in the build outcome may be overridden. Use this for alternate scenarios and sample binary files via $binary: { property: MIME type }. ' +
 				'An empty array is rejected unless the node is also listed in `allowZeroItemFixtures`.',
 		),
 	fixTargetNodeNames: z
@@ -332,6 +332,7 @@ export function createVerifyBuiltWorkflowTool(context: OrchestrationContext) {
 			try {
 				verification = await runWorkflowVerification({
 					prepared,
+					workflow,
 					executionService: target.domainContext.executionService,
 					workflowId,
 					inputData: resolvedInput.inputData,

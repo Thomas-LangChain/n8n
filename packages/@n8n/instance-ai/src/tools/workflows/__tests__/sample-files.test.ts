@@ -60,8 +60,17 @@ describe('createSampleFile', () => {
 		expect(file).toMatchObject({ mimeType });
 		expect(file?.fileName).toMatch(new RegExp(`\\.${file?.fileExtension}$`));
 		expect(file?.bytes).toBe(Buffer.from(file?.data ?? '', 'base64').length);
-		expect(file?.bytes).toBeGreaterThanOrEqual(MIN_REALISTIC_BYTES);
+		if (/^(image|audio)\//.test(mimeType) || mimeType === 'application/pdf') {
+			expect(file?.bytes).toBeGreaterThanOrEqual(MIN_REALISTIC_BYTES);
+		}
 		expect(file?.fileSize).toMatch(/^\d+(\.\d+)? kB$/);
+	});
+
+	it.each([
+		['text/csv', 'name,count\nSample,1\n'],
+		['text/plain', 'Sample text\n'],
+	])('provides readable %s content', (mimeType, content) => {
+		expect(bytesOf(mimeType).toString('utf8')).toBe(content);
 	});
 
 	it('returns the same bytes on every call', () => {

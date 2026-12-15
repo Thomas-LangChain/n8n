@@ -48,6 +48,53 @@ const result = {
 	data: { Trigger: [{}], 'Format Draft': [{}], 'Email Approval': [] },
 } as unknown as ExecutionRunResult;
 
+describe('analyzeVerificationResult — missing input file', () => {
+	it.each(['fixture', 'saved pin', 'live'])('handles missing binary from a %s', (source) => {
+		const error =
+			"This operation expects the node's input data to contain a binary file 'report', but none was found [item 0]";
+		const simulation = { nodeName: 'Download', reason: 'Simulated download' };
+		const analysis = analyzeVerificationResult({
+			result: {
+				executionId: 'exec-1',
+				status: 'error',
+				error,
+				lastNodeExecuted: 'Extract',
+				executedNodeNames: ['Download', 'Extract'],
+				workflowPinnedNodeNames: source === 'saved pin' ? ['Download'] : [],
+			},
+			workflow: {
+				name: 'Test',
+				nodes: [],
+				connections: { Download: { main: [[{ node: 'Extract', type: 'main', index: 0 }]] } },
+			},
+			buildOutcome: makeBuildOutcome({
+				nodeSimulationPlan:
+					source === 'fixture'
+						? [{ ...simulation, verdict: 'simulate', confidence: 'high', source: 'deterministic' }]
+						: [],
+			}),
+			simulatedNodes: source === 'fixture' ? [simulation] : [],
+			stateBefore: undefined,
+			runId: 'run-1',
+		});
+
+		expect(analysis.remediation).toMatchObject(
+			source === 'live'
+				? { category: 'code_fixable', shouldEdit: true }
+				: { category: 'blocked', shouldEdit: false, reason: 'missing_simulated_binary' },
+		);
+		if (source === 'fixture') {
+			expect(analysis.remediation?.guidance).toContain('fixtureOverrides for "Download"');
+			expect(analysis.remediation?.guidance).toContain('$binary entry for "report"');
+		}
+		if (source === 'saved pin') {
+			expect(analysis.remediation?.guidance).toContain(
+				'Verify this part with a representative input file',
+			);
+		}
+	});
+});
+
 describe('analyzeVerificationResult — halted wait gates', () => {
 	it('explains the expected stop at the gate instead of the generic zero-output guidance', () => {
 		const analysis = analyzeVerificationResult({

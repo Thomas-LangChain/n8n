@@ -10,6 +10,13 @@ import {
 export const AGENT_NODE_TYPE = '@n8n/n8n-nodes-langchain.agent';
 export const AGENT_TOOL_NODE_TYPE = '@n8n/n8n-nodes-langchain.agentTool';
 
+const BINARY_PASS_THROUGH_TYPES = new Set([
+	'n8n-nodes-base.noOp',
+	'n8n-nodes-base.if',
+	'n8n-nodes-base.filter',
+	'n8n-nodes-base.switch',
+]);
+
 export function getTriggerMainFlowScope(
 	connections: WorkflowJSON['connections'],
 	triggerNodeName: string,
@@ -60,5 +67,35 @@ export function createVerificationGraph(workflow: WorkflowJSON) {
 		}
 		return names;
 	};
-	return { nodesByName, rootNodeNames, toolsFor, withTools };
+	const passThroughNames = new Set(
+		workflow.nodes.flatMap((node) =>
+			node.name && (node.disabled || BINARY_PASS_THROUGH_TYPES.has(node.type)) ? [node.name] : [],
+		),
+	);
+	const mainInputSources = (
+		name: string,
+		isBoundary: (name: string) => boolean,
+		wasReached: (name: string) => boolean = () => true,
+		skippedWaitNames: readonly string[] = [],
+	) => {
+		const mainParents = (nodeName: string) =>
+			getParentNodes(byDestination, nodeName, NodeConnectionTypes.Main, 1);
+		const pending = mainParents(name);
+		const visited = new Set([name]);
+		const sources: string[] = [];
+		for (const parent of pending) {
+			if (visited.has(parent) || !wasReached(parent)) continue;
+			visited.add(parent);
+			if (
+				!isBoundary(parent) &&
+				(passThroughNames.has(parent) || skippedWaitNames.includes(parent))
+			) {
+				pending.push(...mainParents(parent));
+			} else {
+				sources.push(parent);
+			}
+		}
+		return sources;
+	};
+	return { nodesByName, rootNodeNames, toolsFor, withTools, mainInputSources };
 }
