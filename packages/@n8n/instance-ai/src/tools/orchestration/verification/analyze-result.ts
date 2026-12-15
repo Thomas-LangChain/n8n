@@ -18,6 +18,7 @@ import {
 	classifyChatModelFailure,
 	type ChatModelRecoveryContext,
 } from '../../workflows/chat-model-validation';
+import { createVerificationGraph } from '../../workflows/verification-graph';
 
 export type ChatModelRecoveryOptions = Pick<
 	ChatModelRecoveryContext,
@@ -597,8 +598,48 @@ function buildRedactionNote(
 	);
 }
 
+function remediateMissingSimulatedBinary(
+	result: ExecutionRunResult,
+	errorMessage: string | undefined,
+	workflow: WorkflowJSON | undefined,
+	reachedNames: ReadonlySet<string>,
+	reachedSimulatedNodes: ReadonlyArray<{ nodeName: string }>,
+	buildOutcome: WorkflowBuildOutcome,
+): RemediationMetadata | undefined {
+	if (!workflow || result.cancelled || result.status === 'waiting') return undefined;
+	const pattern =
+		/expects the node's input data to contain a binary file '(.*?)', but none was found/;
+	const nodeError = result.nodeErrors?.find(({ message }) => message && pattern.test(message));
+	const property = (nodeError?.message ?? errorMessage)?.match(pattern)?.[1];
+	const reader = nodeError?.nodeName ?? result.lastNodeExecuted;
+	if (!property || !reader) return undefined;
+	const simulatedNames = new Set(reachedSimulatedNodes.map(({ nodeName }) => nodeName));
+	const sources = createVerificationGraph(workflow).mainInputSources(
+		reader,
+		(name) => simulatedNames.has(name),
+		(name) => reachedNames.has(name),
+		result.skippedWaitNodeNames,
+	);
+	if (sources.length === 0 || sources.some((name) => !simulatedNames.has(name))) return undefined;
+	const [producer] = sources;
+	const canOverride =
+		sources.length === 1 &&
+		buildOutcome.nodeSimulationPlan?.some(
+			(node) => node.nodeName === producer && node.verdict === 'simulate' && !node.haltBranch,
+		);
+	return createRemediation({
+		category: 'blocked',
+		shouldEdit: false,
+		reason: 'missing_simulated_binary',
+		guidance: canOverride
+			? `Retry verification with fixtureOverrides for ${JSON.stringify(producer)}. Include its expected JSON fields and a $binary entry for ${JSON.stringify(property)} with the file's sample MIME type.`
+			: `The simulated input to ${JSON.stringify(reader)} lacks binary property ${JSON.stringify(property)}. Verify this part with a representative input file.`,
+	});
+}
+
 export function analyzeVerificationResult(args: {
 	result: ExecutionRunResult;
+	workflow?: WorkflowJSON;
 	buildOutcome: WorkflowBuildOutcome;
 	simulatedNodes: Array<{ nodeName: string; reason: string }>;
 	/** Wait-gate nodes pinned with zero items — the run is expected to stop at these. */
@@ -665,7 +706,15 @@ export function analyzeVerificationResult(args: {
 			(!hasSimulationPlan && result.status === 'waiting' && !errorMessage && hasOutput));
 	const failureRemediation = success
 		? undefined
-		: classifyVerificationFailure(
+		: (remediateMissingSimulatedBinary(
+				result,
+				errorMessage,
+				args.workflow,
+				reachedNames,
+				reachedSimulatedNodes,
+				buildOutcome,
+			) ??
+			classifyVerificationFailure(
 				errorMessage,
 				// Only escalate a clean status; 'waiting' must keep its needs_setup routing.
 				nodeErrors.length > 0 && result.status === 'success' ? 'error' : result.status,
@@ -675,7 +724,7 @@ export function analyzeVerificationResult(args: {
 				result.lastNodeExecuted,
 				chatModelRelatedNodeNames,
 				chatModelRecovery,
-			);
+			));
 	const allowedRemediation = blockRedactedRepair(failureRemediation, result.redaction, nodeErrors);
 	const budgetRemediation =
 		allowedRemediation?.shouldEdit === true

@@ -4,7 +4,8 @@
  * realistic size, and passes format checks such as decoders and parsers.
  */
 import { isRecord } from '@n8n/utils/is-record';
-import type { BinaryFileType, IBinaryData, IDataObject } from 'n8n-workflow';
+import { fileTypeFromMimeType, type IBinaryData, type IDataObject } from 'n8n-workflow';
+import { createRequire } from 'node:module';
 import { crc32, deflateSync } from 'node:zlib';
 
 /** Marker for a JSON value that must become base64 file data. */
@@ -17,7 +18,6 @@ export interface SampleFile extends IBinaryData {
 	mimeType: string;
 	fileName: string;
 	fileExtension: string;
-	fileType: BinaryFileType;
 	/** Display size, in the format that n8n shows for stored files. */
 	fileSize: string;
 	bytes: number;
@@ -149,23 +149,40 @@ function createPdf(): Buffer {
 
 // ── Registry ────────────────────────────────────────────────────────────────
 
+function createXlsx(): Buffer {
+	const XLSX: typeof import('@e965/xlsx') = createRequire(__filename)('@e965/xlsx');
+	const workbook = XLSX.utils.book_new();
+	const sheet = XLSX.utils.aoa_to_sheet([
+		['name', 'count'],
+		['Sample', 1],
+	]);
+	XLSX.utils.book_append_sheet(workbook, sheet, 'Sample');
+	return Buffer.from(XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }));
+}
+
+export const SAMPLE_XLSX_MIME_TYPE =
+	'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
 export const SAMPLE_FILE_MIME_TYPES = [
 	'image/png',
 	'image/jpeg',
 	'audio/mpeg',
 	'application/pdf',
+	'text/csv',
+	'text/plain',
+	SAMPLE_XLSX_MIME_TYPE,
 ] as const;
 
 type SampleMimeType = (typeof SAMPLE_FILE_MIME_TYPES)[number];
 
-const GENERATORS: Record<
-	SampleMimeType,
-	{ extension: string; fileType: BinaryFileType; create: () => Buffer }
-> = {
-	'image/png': { extension: 'png', fileType: 'image', create: createPng },
-	'image/jpeg': { extension: 'jpg', fileType: 'image', create: createJpeg },
-	'audio/mpeg': { extension: 'mp3', fileType: 'audio', create: createMp3 },
-	'application/pdf': { extension: 'pdf', fileType: 'pdf', create: createPdf },
+const GENERATORS: Record<SampleMimeType, { extension: string; create: () => Buffer }> = {
+	'image/png': { extension: 'png', create: createPng },
+	'image/jpeg': { extension: 'jpg', create: createJpeg },
+	'audio/mpeg': { extension: 'mp3', create: createMp3 },
+	'application/pdf': { extension: 'pdf', create: createPdf },
+	'text/csv': { extension: 'csv', create: () => Buffer.from('name,count\nSample,1\n') },
+	'text/plain': { extension: 'txt', create: () => Buffer.from('Sample text\n') },
+	[SAMPLE_XLSX_MIME_TYPE]: { extension: 'xlsx', create: createXlsx },
 };
 
 const cache = new Map<SampleMimeType, SampleFile>();
@@ -180,14 +197,14 @@ export function createSampleFile(mimeType: string): SampleFile | undefined {
 	if (!isSampleMimeType(normalized)) return undefined;
 	const cached = cache.get(normalized);
 	if (cached) return { ...cached };
-	const { extension, fileType, create } = GENERATORS[normalized];
+	const { extension, create } = GENERATORS[normalized];
 	const bytes = create();
 	const file: SampleFile = {
 		data: bytes.toString('base64'),
 		mimeType: normalized,
 		fileName: `sample.${extension}`,
 		fileExtension: extension,
-		fileType,
+		fileType: fileTypeFromMimeType(normalized),
 		fileSize: `${Number((bytes.length / 1000).toPrecision(3))} kB`,
 		bytes: bytes.length,
 	};

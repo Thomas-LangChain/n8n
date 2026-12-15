@@ -16,7 +16,9 @@
  *   the item is a schema-shaped placeholder.
  */
 
+import { isRecord } from '@n8n/utils/is-record';
 import type { OutputSchemaLookup, WorkflowJSON } from '@n8n/workflow-sdk';
+import { isSafeObjectProperty } from 'n8n-workflow';
 
 import { classifyNodesForSimulation } from './classify-node-destructiveness.service';
 import {
@@ -25,6 +27,8 @@ import {
 	withPassThroughFloor,
 	type SimulationFixtures,
 } from './generate-simulation-fixtures.service';
+import { SAMPLE_BINARY_KEY, SAMPLE_XLSX_MIME_TYPE } from './sample-files';
+import { createVerificationGraph } from './verification-graph';
 import { deriveWaitGateScripts } from './wait-gate-script';
 import {
 	isMockableTriggerNodeType,
@@ -309,6 +313,39 @@ function withDeclaredOutputVerdicts(
 	return overriddenPlan;
 }
 
+const EXTRACT_SAMPLE_TYPES = new Map([
+	['csv', 'text/csv'],
+	['xlsx', SAMPLE_XLSX_MIME_TYPE],
+	['pdf', 'application/pdf'],
+	['text', 'text/plain'],
+]);
+
+function binaryFixtureRequirement(node: WorkflowJSON['nodes'][number]) {
+	const parameters = isRecord(node.parameters) ? node.parameters : {};
+	let parameter = 'binaryPropertyName';
+	let multiple = false;
+	let mime: string | undefined;
+	if (node.type === 'n8n-nodes-base.extractFromFile') {
+		const operation = parameters.operation ?? 'csv';
+		if (typeof operation === 'string') mime = EXTRACT_SAMPLE_TYPES.get(operation);
+	} else if (node.type === 'n8n-nodes-base.editImage' && parameters.operation !== 'create') {
+		parameter = 'dataPropertyName';
+		mime = 'image/png';
+	} else if (
+		node.type === '@n8n/n8n-nodes-langchain.openAi' &&
+		parameters.resource === 'image' &&
+		parameters.operation === 'analyze' &&
+		parameters.inputType === 'base64'
+	) {
+		multiple = true;
+		mime = 'image/png';
+	}
+	const property = parameters[parameter] ?? 'data';
+	if (!mime || typeof property !== 'string' || property.startsWith('=')) return undefined;
+	const names = multiple ? property.split(',').map((name) => name.trim()) : [property];
+	return { names: names.filter((name) => name && isSafeObjectProperty(name)), mime };
+}
+
 /**
  * Fill in a placeholder for every non-halted simulated node the fixture map
  * missed, then rebuild the pass-through nodes from their input. Halted wait
@@ -340,10 +377,51 @@ function withFixtureFloor(
 		missing.length > 0
 			? { ...buildPlaceholderFixtures(workflow, missing, outputSchemaLookup), ...fixtures }
 			: fixtures;
-	return withPassThroughFloor(floored, workflow, {
+	const declaredNodeNames = new Set(Object.keys(declaredFixtures ?? {}));
+	const rebuilt = withPassThroughFloor(floored, workflow, {
 		outputSchemaLookup,
-		declaredNodeNames: new Set(Object.keys(declaredFixtures ?? {})),
+		declaredNodeNames,
 	});
+	const graph = createVerificationGraph(workflow);
+	const simulated = new Set(
+		plan.filter((node) => node.verdict === 'simulate').map((node) => node.nodeName),
+	);
+	const halted = new Set(
+		plan
+			.filter((node) => node.verdict === 'simulate' && node.haltBranch)
+			.map((node) => node.nodeName),
+	);
+	const requirements = new Map<string, Map<string, string>>();
+	for (const [name, reader] of graph.nodesByName) {
+		if (simulated.has(name)) continue;
+		const requirement = binaryFixtureRequirement(reader);
+		if (!requirement) continue;
+		for (const parent of graph.mainInputSources(name, (parent) => simulated.has(parent))) {
+			if (!simulated.has(parent) || halted.has(parent) || declaredNodeNames.has(parent)) continue;
+			const properties = requirements.get(parent) ?? new Map<string, string>();
+			for (const property of requirement.names) {
+				if (!properties.has(property)) properties.set(property, requirement.mime);
+			}
+			if (properties.size > 0) requirements.set(parent, properties);
+		}
+	}
+	return Object.fromEntries(
+		Object.entries(rebuilt).map(([name, items]) => {
+			const properties = requirements.get(name);
+			if (!properties) return [name, items];
+			return [
+				name,
+				items.map((item) => {
+					const existing = item[SAMPLE_BINARY_KEY];
+					if (existing !== undefined && !isRecord(existing)) return item;
+					return {
+						...item,
+						[SAMPLE_BINARY_KEY]: { ...Object.fromEntries(properties), ...existing },
+					};
+				}),
+			];
+		}),
+	);
 }
 
 export async function planVerificationSimulation({

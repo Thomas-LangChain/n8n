@@ -5,6 +5,8 @@
  * analysis — success requires every pass to succeed, coverage is the union.
  */
 
+import type { WorkflowJSON } from '@n8n/workflow-sdk';
+
 import {
 	analyzeVerificationResult,
 	buildSimulationNote,
@@ -30,6 +32,7 @@ export interface ScriptedGateRunArgs {
 	prepared: PreparedVerificationRun;
 	executionService: Pick<InstanceAiExecutionService, 'run'>;
 	workflowId: string;
+	workflow?: WorkflowJSON;
 	inputData?: Record<string, unknown>;
 	triggerNodeName?: string;
 	timeout?: number;
@@ -80,6 +83,7 @@ export async function runScriptedGateVerification(args: ScriptedGateRunArgs): Pr
 		});
 		const analysis = analyzeVerificationResult({
 			result,
+			workflow: args.workflow,
 			buildOutcome,
 			simulatedNodes: prepared.simulatedNodes,
 			triggerNodeName: args.triggerNodeName,

@@ -9,10 +9,17 @@ vi.mock('../generate-simulation-fixtures.service', async (importOriginal) => ({
 	generateSimulationFixtures: vi.fn(),
 }));
 
-import type { NodeSimulationVerdict } from '../../../workflow-loop/workflow-loop-state';
+import { extractXlsxAsRows } from '../../../parsers/xlsx-parser';
+import type {
+	NodeSimulationVerdict,
+	WorkflowBuildOutcome,
+} from '../../../workflow-loop/workflow-loop-state';
+import { prepareVerificationRun } from '../../orchestration/verification/prepare-run';
+import { runWorkflowVerification } from '../../orchestration/verification/run-workflow-verification';
 import { classifyNodesForSimulation } from '../classify-node-destructiveness.service';
 import { generateSimulationFixtures } from '../generate-simulation-fixtures.service';
 import { planVerificationSimulation } from '../plan-verification-simulation';
+import { resolveSampleFileMarkers } from '../sample-files';
 
 const mockClassify = classifyNodesForSimulation as MockedFunction<
 	typeof classifyNodesForSimulation
@@ -61,6 +68,90 @@ describe('planVerificationSimulation — simulated trigger verdicts', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockGenerateFixtures.mockResolvedValue({});
+	});
+
+	it('supplies a readable workbook when a simulated download feeds file extraction', async () => {
+		const workflow = wf(
+			[
+				{ name: 'Download', type: 'n8n-nodes-base.googleDrive' },
+				{ name: 'Extract', type: 'n8n-nodes-base.extractFromFile' },
+			],
+			{ Download: { main: [[{ node: 'Extract', type: 'main', index: 0 }]] } },
+		);
+		workflow.nodes[1].parameters = { operation: 'xlsx', binaryPropertyName: 'report' };
+		mockClassify.mockResolvedValue([
+			{ ...executeVerdict('Download'), verdict: 'simulate' },
+			executeVerdict('Extract'),
+		]);
+		mockGenerateFixtures.mockResolvedValue({ Download: [{ id: 'report-1' }] });
+
+		const simulation = await planVerificationSimulation({ workflow, workflowId: 'wf-1' });
+		const buildOutcome: WorkflowBuildOutcome = {
+			...simulation,
+			workItemId: 'work-1',
+			taskId: 'task-1',
+			workflowId: 'wf-1',
+			submitted: true,
+			triggerType: 'manual_or_testable',
+			needsUserInput: false,
+			summary: 'Built',
+		};
+		const prepared = prepareVerificationRun(buildOutcome, {});
+		if (prepared.kind !== 'ready') throw new Error('Expected verification fixtures');
+
+		const { result, analysis } = await runWorkflowVerification({
+			prepared: prepared.prepared,
+			executionService: {
+				run: async (_id, _input, options) => {
+					const { json, binary } = resolveSampleFileMarkers(
+						options?.verificationPinData?.Download?.[0],
+					);
+					expect(json).toEqual({ id: 'report-1' });
+					const file = binary?.report;
+					if (!file) throw new Error('Expected a workbook in the report binary property');
+					const workbook = await extractXlsxAsRows(file, 0, {});
+					return { executionId: 'exec-1', status: 'success', data: { Extract: workbook.rows } };
+				},
+			},
+			workflowId: 'wf-1',
+			buildOutcome,
+			stateBefore: undefined,
+			runId: 'run-1',
+		});
+
+		expect(analysis.success).toBe(true);
+		expect(result.data?.Extract).toEqual([{ name: 'Sample', count: 1 }]);
+	});
+
+	it.each([
+		['n8n-nodes-base.gmailTrigger', 'pdf', 'application/pdf'],
+		['n8n-nodes-base.form', 'text', 'text/plain'],
+		['n8n-nodes-base.googleDrive', 'csv', 'text/csv'],
+	])('adds a file to a synthesized %s fixture for %s extraction', async (type, operation, mime) => {
+		const workflow = wf(
+			[
+				{ name: 'File source', type },
+				{ name: 'Route file', type: 'n8n-nodes-base.noOp' },
+				{ name: 'Extract', type: 'n8n-nodes-base.extractFromFile' },
+			],
+			{
+				'File source': { main: [[{ node: 'Route file', type: 'main', index: 0 }]] },
+				'Route file': { main: [[{ node: 'Extract', type: 'main', index: 0 }]] },
+			},
+		);
+		workflow.nodes[2].parameters = { operation };
+		mockClassify.mockResolvedValue([
+			{ ...executeVerdict('File source'), verdict: 'simulate' },
+			executeVerdict('Route file'),
+			executeVerdict('Extract'),
+		]);
+
+		const { simulationFixtures } = await planVerificationSimulation({
+			workflow,
+			workflowId: 'wf-1',
+		});
+
+		expect(simulationFixtures?.['File source']).toEqual([{ $binary: { data: mime } }]);
 	});
 
 	it('passes the models and usage callback to classification and fixture generation', async () => {
