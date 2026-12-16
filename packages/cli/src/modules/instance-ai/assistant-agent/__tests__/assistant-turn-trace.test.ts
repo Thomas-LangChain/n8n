@@ -177,6 +177,31 @@ describe('AssistantTurnTrace', () => {
 		expect(releaseTraceClient).toHaveBeenCalledWith('ls-trace-1');
 	});
 
+	it.each([
+		['Before.', 'After ', 'Before.\n\nAfter this.'],
+		['Before.\n\n', 'After ', 'Before.\n\nAfter this.'],
+		['Before.', '\n\nAfter ', 'Before.\n\nAfter this.'],
+		['Before.\n ', '\nAfter ', 'Before.\n \nAfter this.'],
+	])('preserves the reply boundary between %j and %j', async (before, after, response) => {
+		const { context, rootRun, finishRun } = traceContext();
+		const trace = new AssistantTurnTrace(context, 'run-1', logger());
+
+		trace.observeChunk({ type: 'finish-step' });
+		trace.observeChunk({ type: 'text-delta', id: 't-1', delta: before });
+		trace.observeChunk({ type: 'finish-step' });
+		trace.observeChunk({ type: 'text-delta', id: 't-2', delta: '' });
+		trace.observeChunk({ type: 'finish-step' });
+		trace.observeChunk({ type: 'text-delta', id: 't-3', delta: after });
+		trace.observeChunk({ type: 'text-delta', id: 't-3', delta: 'this.' });
+		trace.observeChunk({ type: 'finish-step' });
+		await trace.finish({ status: 'completed' });
+
+		expect(finishRun).toHaveBeenCalledWith(
+			rootRun,
+			expect.objectContaining({ outputs: { status: 'completed', runId: 'run-1', response } }),
+		);
+	});
+
 	it('finishes a suspended turn with the tool that waits for the user', async () => {
 		const { context, rootRun, finishRun } = traceContext();
 		const trace = new AssistantTurnTrace(context, 'run-1', logger());

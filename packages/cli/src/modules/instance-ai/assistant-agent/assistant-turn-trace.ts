@@ -218,6 +218,8 @@ export class AssistantTurnTrace {
 
 	private outputText = '';
 
+	private pendingStepBoundary = false;
+
 	private suspension: SuspensionInfo | undefined;
 
 	private finished = false;
@@ -340,12 +342,26 @@ export class AssistantTurnTrace {
 		if (RESPONSE_CHUNK_TYPES.has(chunk.type)) this.recordFirstResponse();
 		switch (chunk.type) {
 			case 'text-delta':
+				if (chunk.delta && this.pendingStepBoundary) {
+					const trailingWhitespace = this.outputText.slice(this.outputText.trimEnd().length);
+					const leadingWhitespace = chunk.delta.slice(
+						0,
+						chunk.delta.length - chunk.delta.trimStart().length,
+					);
+					if (!/\n[^\S\n]*\n/.test(trailingWhitespace + leadingWhitespace)) {
+						this.outputText += '\n\n';
+					}
+					this.pendingStepBoundary = false;
+				}
 				this.outputText += chunk.delta;
 				// Only the first visible text decides the first visible state.
 				if (!this.sawText && chunk.delta.trim().length > 0) {
 					this.sawText = true;
 					this.signals.push({ kind: 'text', text: chunk.delta });
 				}
+				break;
+			case 'finish-step':
+				this.pendingStepBoundary = this.outputText.length > 0;
 				break;
 			case 'tool-call':
 				this.signals.push({
