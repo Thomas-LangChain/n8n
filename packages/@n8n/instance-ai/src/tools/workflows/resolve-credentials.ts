@@ -28,6 +28,7 @@ import {
 	getValidCredentialTypes,
 	resolveSupportedSiblingCredentialType,
 } from './setup-workflow.service';
+import { isTriggerNodeType } from './workflow-json-utils';
 import type { InstanceAiContext } from '../../types';
 
 export type { ResolvedCredential };
@@ -719,8 +720,8 @@ export async function resolveCredentials(
 	// auth is switched to — is gateway-supported. Otherwise leave it for setup.
 	for (const node of json.nodes ?? []) {
 		if (!node.name) continue;
-		const requiredTypes = await getValidCredentialTypes(ctx, node);
-		for (const credType of requiredTypes) {
+		const validTypes = await getValidCredentialTypes(ctx, node);
+		for (const credType of validTypes) {
 			const creds = (node.credentials ?? {}) as Record<string, unknown>;
 			const existing = creds[credType];
 			if (existing !== undefined && existing !== null) continue;
@@ -743,7 +744,27 @@ export async function resolveCredentials(
 					// No n8n-credits option — still prefer a managed-OAuth sibling so
 					// setup offers one-click OAuth instead of an API-key form. Nothing
 					// is attached; the slot stays open for setup like today.
-					await switchToManagedOAuth(node, credType);
+					const effectiveType = (await switchToManagedOAuth(node, credType)) ?? credType;
+					if (node.disabled || isTriggerNodeType(node.type)) continue;
+
+					const description = await ctx.nodeService
+						.getDescription?.(node.type, node.typeVersion ?? 1)
+						.catch(() => undefined);
+					const parameters = node.parameters;
+					const required =
+						description?.credentials?.some(
+							(credential) => credential.name === effectiveType && credential.required === true,
+						) ||
+						(parameters?.authentication === 'genericCredentialType' &&
+							parameters.genericAuthType === effectiveType) ||
+						(parameters?.authentication === 'predefinedCredentialType' &&
+							parameters.nodeCredentialType === effectiveType);
+					if (!required) continue;
+
+					mockedCredentialTypesSet.add(effectiveType);
+					const mockedTypes = (mockedCredentialsByNode[node.name] ??= []);
+					if (!mockedTypes.includes(effectiveType)) mockedTypes.push(effectiveType);
+					if (!mockedNodeNames.includes(node.name)) mockedNodeNames.push(node.name);
 					continue;
 				}
 				managedType = siblingType;

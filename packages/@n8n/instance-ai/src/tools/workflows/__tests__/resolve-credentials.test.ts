@@ -1,7 +1,10 @@
 import type { NodeJSON, WorkflowJSON } from '@n8n/workflow-sdk';
 import type { Mock } from 'vitest';
 
-import type { InstanceAiContext } from '../../../types';
+import type { InstanceAiContext, NodeDescription } from '../../../types';
+import { prepareVerificationRun } from '../../orchestration/verification/prepare-run';
+import { planVerificationSimulation } from '../plan-verification-simulation';
+import { reconcileSimulationPlan } from '../reconcile-simulation-plan';
 import {
 	buildCredentialMap,
 	buildCredentialResolutionNote,
@@ -91,6 +94,115 @@ describe('resolveCredentials', () => {
 			expect(result.mockedCredentialTypes).toEqual(['slackApi']);
 			expect(result.mockedCredentialsByNode).toEqual({ Slack: ['slackApi'] });
 			expect(json.nodes[0].credentials).toEqual({});
+		});
+
+		it('simulates an omitted Slack credential until the user attaches it', async () => {
+			const json = makeWorkflow({
+				nodes: [
+					{
+						id: 'trigger',
+						name: 'Trigger',
+						type: 'n8n-nodes-base.manualTrigger',
+						typeVersion: 1,
+						position: [-100, 0],
+					},
+					{
+						id: '1',
+						name: 'Slack',
+						type: 'n8n-nodes-base.slack',
+						typeVersion: 2,
+						position: [0, 0],
+						parameters: { authentication: 'accessToken', resource: 'channel', operation: 'get' },
+					},
+					{
+						id: '2',
+						name: 'Edit Fields',
+						type: 'n8n-nodes-base.set',
+						typeVersion: 3,
+						position: [100, 0],
+					},
+				],
+				connections: {
+					Trigger: { main: [[{ node: 'Slack', type: 'main', index: 0 }]] },
+					Slack: { main: [[{ node: 'Edit Fields', type: 'main', index: 0 }]] },
+				},
+			});
+			const ctx = createMockContext();
+			ctx.nodeService.getDescription = vi.fn(
+				async (type): Promise<NodeDescription> => ({
+					name: type,
+					displayName: type,
+					description: '',
+					group: [],
+					version: 2,
+					properties: [],
+					inputs: ['main'],
+					outputs: ['main'],
+					credentials:
+						type === 'n8n-nodes-base.slack'
+							? [
+									{
+										name: 'slackApi',
+										required: true,
+										displayOptions: { show: { authentication: ['accessToken'] } },
+									},
+									{
+										name: 'slackOAuth2Api',
+										required: true,
+										displayOptions: { show: { authentication: ['oAuth2'] } },
+									},
+									{ name: 'optionalApi' },
+								]
+							: [],
+				}),
+			);
+			const metadata = await resolveCredentials(json, undefined, ctx, makeCredentialMap([]));
+			const plan = await planVerificationSimulation({
+				workflow: json,
+				workflowId: 'wf-1',
+				mockedNodeNames: metadata.mockedNodeNames,
+			});
+
+			expect(json.nodes[1].credentials).toBeUndefined();
+			expect(metadata.mockedCredentialsByNode).toEqual({ Slack: ['slackApi'] });
+			expect(plan.nodeSimulationPlan).toEqual([
+				expect.objectContaining({ nodeName: 'Slack', verdict: 'simulate' }),
+				expect.objectContaining({ nodeName: 'Edit Fields', verdict: 'execute' }),
+			]);
+			expect(plan.simulationFixtures?.Slack).toHaveLength(1);
+
+			const buildOutcome = {
+				workItemId: 'wi-1',
+				taskId: 'task-1',
+				workflowId: 'wf-1',
+				submitted: true,
+				triggerType: 'manual_or_testable' as const,
+				needsUserInput: false,
+				summary: 'Built',
+				...metadata,
+				...plan,
+			};
+			expect(
+				prepareVerificationRun(buildOutcome, { fixtureOverrides: { Slack: [{ id: 'C123' }] } }),
+			).toMatchObject({
+				kind: 'ready',
+				prepared: { verificationPinData: { Slack: [{ id: 'C123' }] } },
+			});
+
+			json.nodes[1].credentials = { slackApi: { id: 'cred-1', name: 'Slack account' } };
+			const patch = await reconcileSimulationPlan({
+				workflow: json,
+				buildOutcome,
+				availableCredentials: makeCredentialMap([
+					{ id: 'cred-1', name: 'Slack account', type: 'slackApi' },
+				]),
+			});
+
+			expect(patch?.nodeSimulationPlan).toEqual([
+				expect.objectContaining({ nodeName: 'Slack', verdict: 'execute' }),
+				expect.objectContaining({ nodeName: 'Edit Fields', verdict: 'execute' }),
+			]);
+			expect(patch?.simulationFixtures).toBeUndefined();
 		});
 
 		it('mocks null credentials', async () => {
@@ -726,8 +838,16 @@ describe('resolveCredentials', () => {
 				.fn()
 				.mockResolvedValue({
 					credentials: [
-						{ name: 'notionApi', displayOptions: { show: { authentication: ['apiKey'] } } },
-						{ name: 'notionOAuth2Api', displayOptions: { show: { authentication: ['oAuth2'] } } },
+						{
+							name: 'notionApi',
+							required: true,
+							displayOptions: { show: { authentication: ['apiKey'] } },
+						},
+						{
+							name: 'notionOAuth2Api',
+							required: true,
+							displayOptions: { show: { authentication: ['oAuth2'] } },
+						},
 					],
 				});
 		}
@@ -827,7 +947,9 @@ describe('resolveCredentials', () => {
 			expect(json.nodes[0].parameters).toEqual({ authentication: 'oAuth2' });
 			expect(json.nodes[0].credentials).toBeUndefined();
 			expect(result.resolvedCredentialsByNode).toEqual({});
-			expect(result.mockedNodeNames).toEqual([]);
+			expect(result.mockedNodeNames).toEqual(['Notion']);
+			expect(result.mockedCredentialTypes).toEqual(['notionOAuth2Api']);
+			expect(result.mockedCredentialsByNode).toEqual({ Notion: ['notionOAuth2Api'] });
 		});
 
 		describe('for a node that a build already switched to managed OAuth', () => {
